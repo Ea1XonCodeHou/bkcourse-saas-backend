@@ -76,8 +76,12 @@ MIDDLEWARE += ()
 CORS_ALLOW_CREDENTIALS = True
 
 # CORS白名单，需要配置环境变量，线上需要在开发者中心->应用开发->应用引擎->环境配置中添加环境变量
+_cors_allowed_origin = os.getenv("CORS_ALLOWED_ORIGIN", "")
+# 支持单个域名或逗号分隔的多个域名，并过滤空值
 CORS_ALLOWED_ORIGINS = [
-    os.getenv('CORS_ALLOWED_ORIGIN'),     # 允许跨域的域名
+    origin.strip()
+    for origin in _cors_allowed_origin.split(",")
+    if origin.strip()
 ]
 
 # 默认数据库AUTO字段类型
