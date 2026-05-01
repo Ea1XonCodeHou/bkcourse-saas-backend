@@ -19,7 +19,7 @@ from django.shortcuts import render
 from blueking.component.shortcuts import get_client_by_request
 from home_application.constants import MAX_ATTEMPTS, JOB_RESULT_ATTEMPTS_INTERVAL, JOB_BK_BIZ_ID, BK_JOB_HOST, \
     WEB_SUCCESS_CODE, SEARCH_FILE_PLAN_ID, WAITING_CODE, SUCCESS_CODE, BACKUP_FILE_PLAN_ID
-from home_application.models import BackupRecord
+from home_application.models import BackupRecord, BizInfo
 
 
 # 开发框架中通过中间件默认是需要登录态的，如有不需要登录的，可添加装饰器login_exempt
@@ -186,20 +186,440 @@ def search_file(request):
     """
     根据主机IP、文件目录和文件后缀，查询符合条件的主机文件
     """
+    host_id_list_str = request.GET.get("host_id_list", "")
+    search_path = request.GET.get("search_path", "")
+    suffix = request.GET.get("suffix", "")
 
-    pass
+    if not host_id_list_str or not search_path or not suffix:
+        return JsonResponse(
+            {
+                "result": False,
+                "code": 1,
+                "message": "参数缺失，请检查 host_id_list、search_path、suffix",
+                "data": [],
+            }
+        )
+
+    try:
+        host_id_list = [int(bk_host_id) for bk_host_id in host_id_list_str.split(",") if bk_host_id.strip()]
+    except ValueError:
+        return JsonResponse(
+            {
+                "result": False,
+                "code": 1,
+                "message": "host_id_list 参数格式错误，应为逗号分隔的数字列表",
+                "data": [],
+            }
+        )
+
+    kwargs = {
+        "bk_scope_type": "biz",
+        "bk_scope_id": JOB_BK_BIZ_ID,
+        "job_plan_id": SEARCH_FILE_PLAN_ID,
+        "global_var_list": [
+            {
+                "name": "host_list",
+                "server": {
+                    "host_id_list": host_id_list,
+                },
+            },
+            {
+                "name": "search_path",
+                "value": search_path,
+            },
+            {
+                "name": "suffix",
+                "value": suffix,
+            },
+        ],
+    }
+
+    client = get_client_by_request(request)
+    execute_result = client.jobv3.execute_job_plan(**kwargs)
+    if not execute_result.get("result"):
+        return JsonResponse(
+            {
+                "result": False,
+                "code": 1,
+                "message": execute_result.get("message", "执行文件查询方案失败"),
+                "data": [],
+            }
+        )
+
+    job_instance_id = execute_result.get("data", {}).get("job_instance_id")
+    if not job_instance_id:
+        return JsonResponse(
+            {
+                "result": False,
+                "code": 1,
+                "message": "未获取到 job_instance_id",
+                "data": [],
+            }
+        )
+
+    status_kwargs = {
+        "bk_scope_type": "biz",
+        "bk_scope_id": JOB_BK_BIZ_ID,
+        "job_instance_id": job_instance_id,
+    }
+
+    attempts = 0
+    step_instance_list = []
+    while attempts < MAX_ATTEMPTS:
+        status_result = client.jobv3.get_job_instance_status(**status_kwargs)
+        if not status_result.get("result"):
+            return JsonResponse(
+                {
+                    "result": False,
+                    "code": 1,
+                    "message": status_result.get("message", "查询作业执行状态失败"),
+                    "data": [],
+                }
+            )
+
+        step_instance_list = status_result.get("data", {}).get("step_instance_list", [])
+        if not step_instance_list:
+            time.sleep(JOB_RESULT_ATTEMPTS_INTERVAL)
+            attempts += 1
+            continue
+
+        status = step_instance_list[0].get("status")
+        if status == WAITING_CODE:
+            time.sleep(JOB_RESULT_ATTEMPTS_INTERVAL)
+        elif status != SUCCESS_CODE:
+            return JsonResponse(
+                {
+                    "result": False,
+                    "code": 0,
+                    "message": "search failed",
+                    "job_url": "{}/{}/execute/task_instance/{}".format(BK_JOB_HOST, JOB_BK_BIZ_ID, job_instance_id),
+                    "data": [],
+                }
+            )
+        else:
+            break
+        attempts += 1
+
+    if attempts >= MAX_ATTEMPTS or not step_instance_list:
+        return JsonResponse(
+            {
+                "result": False,
+                "code": 1,
+                "message": "查询作业结果超时",
+                "job_url": "{}/{}/execute/task_instance/{}".format(BK_JOB_HOST, JOB_BK_BIZ_ID, job_instance_id),
+                "data": [],
+            }
+        )
+
+    step_instance_id = step_instance_list[0].get("step_instance_id")
+    if not step_instance_id:
+        step_instance_id = step_instance_list[0].get("id")
+    if not step_instance_id:
+        return JsonResponse(
+            {
+                "result": False,
+                "code": 1,
+                "message": "未获取到 step_instance_id",
+                "data": [],
+            }
+        )
+
+    log_list = []
+    for bk_host_id in host_id_list:
+        log_kwargs = {
+            "bk_scope_type": "biz",
+            "bk_scope_id": JOB_BK_BIZ_ID,
+            "job_instance_id": job_instance_id,
+            "step_instance_id": step_instance_id,
+            "bk_host_id": bk_host_id,
+        }
+        log_result = client.jobv3.get_job_instance_ip_log(**log_kwargs)
+        if not log_result.get("result"):
+            log_list.append(
+                {
+                    "bk_host_id": bk_host_id,
+                    "message": log_result.get("message", "查询作业日志失败"),
+                }
+            )
+            continue
+
+        response = log_result.get("data", {})
+        step_res = response.get("log_content", "")
+
+        if not step_res:
+            log_list.append(
+                {
+                    "bk_host_id": bk_host_id,
+                    "message": "未获取到日志内容",
+                }
+            )
+            continue
+
+        try:
+            json_step_res = json.loads(step_res)
+        except (TypeError, json.JSONDecodeError):
+            json_step_res = {
+                "message": "作业日志非JSON格式，请到JOB平台查看详情",
+            }
+
+        json_step_res["bk_host_id"] = response.get("bk_host_id", bk_host_id)
+        log_list.append(json_step_res)
+
+    res_data = {
+        "result": True,
+        "code": WEB_SUCCESS_CODE,
+        "job_instance_id": job_instance_id,
+        "job_url": "{}/{}/execute/task_instance/{}".format(BK_JOB_HOST, JOB_BK_BIZ_ID, job_instance_id),
+        "data": log_list,
+    }
+    return JsonResponse(res_data)
 
 
 def backup_file(request):
     """
     根据主机IP、文件目录和文件后缀，备份符合条件的主机文件到指定目录
     """
-    pass
+    host_id_list_str = request.GET.get("host_id_list", "")
+    search_path = request.GET.get("search_path", "")
+    suffix = request.GET.get("suffix", "")
+    backup_path = request.GET.get("backup_path", "")
+
+    if not host_id_list_str or not search_path or not suffix or not backup_path:
+        return JsonResponse(
+            {
+                "result": False,
+                "code": 1,
+                "message": "参数缺失，请检查 host_id_list、search_path、suffix、backup_path",
+                "data": [],
+            }
+        )
+
+    try:
+        host_id_list = [int(bk_host_id) for bk_host_id in host_id_list_str.split(",") if bk_host_id.strip()]
+    except ValueError:
+        return JsonResponse(
+            {
+                "result": False,
+                "code": 1,
+                "message": "host_id_list 参数格式错误，应为逗号分隔的数字列表",
+                "data": [],
+            }
+        )
+
+    kwargs = {
+        "bk_scope_type": "biz",
+        "bk_scope_id": JOB_BK_BIZ_ID,
+        "job_plan_id": BACKUP_FILE_PLAN_ID,
+        "global_var_list": [
+            {
+                "name": "host_list",
+                "server": {
+                    "host_id_list": host_id_list,
+                },
+            },
+            {
+                "name": "search_path",
+                "value": search_path,
+            },
+            {
+                "name": "suffix",
+                "value": suffix,
+            },
+            {
+                "name": "backup_path",
+                "value": backup_path,
+            },
+        ],
+    }
+
+    client = get_client_by_request(request)
+    execute_result = client.jobv3.execute_job_plan(**kwargs)
+    if not execute_result.get("result"):
+        return JsonResponse(
+            {
+                "result": False,
+                "code": 1,
+                "message": execute_result.get("message", "执行文件备份方案失败"),
+                "data": [],
+            }
+        )
+
+    job_instance_id = execute_result.get("data", {}).get("job_instance_id")
+    if not job_instance_id:
+        return JsonResponse(
+            {
+                "result": False,
+                "code": 1,
+                "message": "未获取到 job_instance_id",
+                "data": [],
+            }
+        )
+
+    status_kwargs = {
+        "bk_scope_type": "biz",
+        "bk_scope_id": JOB_BK_BIZ_ID,
+        "job_instance_id": job_instance_id,
+    }
+
+    attempts = 0
+    step_instance_list = []
+    while attempts < MAX_ATTEMPTS:
+        status_result = client.jobv3.get_job_instance_status(**status_kwargs)
+        if not status_result.get("result"):
+            return JsonResponse(
+                {
+                    "result": False,
+                    "code": 1,
+                    "message": status_result.get("message", "查询作业执行状态失败"),
+                    "data": [],
+                }
+            )
+
+        step_instance_list = status_result.get("data", {}).get("step_instance_list", [])
+        if not step_instance_list:
+            time.sleep(JOB_RESULT_ATTEMPTS_INTERVAL)
+            attempts += 1
+            continue
+
+        status = step_instance_list[0].get("status")
+        if status == WAITING_CODE:
+            time.sleep(JOB_RESULT_ATTEMPTS_INTERVAL)
+        elif status != SUCCESS_CODE:
+            return JsonResponse(
+                {
+                    "result": False,
+                    "code": 0,
+                    "message": "backup failed",
+                    "job_url": "{}/{}/execute/task_instance/{}".format(BK_JOB_HOST, JOB_BK_BIZ_ID, job_instance_id),
+                    "data": [],
+                }
+            )
+        else:
+            break
+        attempts += 1
+
+    if attempts >= MAX_ATTEMPTS or not step_instance_list:
+        return JsonResponse(
+            {
+                "result": False,
+                "code": 1,
+                "message": "查询作业结果超时",
+                "job_url": "{}/{}/execute/task_instance/{}".format(BK_JOB_HOST, JOB_BK_BIZ_ID, job_instance_id),
+                "data": [],
+            }
+        )
+
+    step_instance_id = step_instance_list[0].get("step_instance_id")
+    if not step_instance_id:
+        step_instance_id = step_instance_list[0].get("id")
+    if not step_instance_id:
+        return JsonResponse(
+            {
+                "result": False,
+                "code": 1,
+                "message": "未获取到 step_instance_id",
+                "data": [],
+            }
+        )
+
+    operator = getattr(getattr(request, "user", None), "username", "") or ""
+    job_link = "{}/biz/{}/execute/task/{}".format(BK_JOB_HOST, JOB_BK_BIZ_ID, job_instance_id)
+
+    log_list = []
+    for bk_host_id in host_id_list:
+        log_kwargs = {
+            "bk_scope_type": "biz",
+            "bk_scope_id": JOB_BK_BIZ_ID,
+            "job_instance_id": job_instance_id,
+            "step_instance_id": step_instance_id,
+            "bk_host_id": bk_host_id,
+        }
+        log_result = client.jobv3.get_job_instance_ip_log(**log_kwargs)
+        if not log_result.get("result"):
+            log_list.append(
+                {
+                    "bk_host_id": bk_host_id,
+                    "message": log_result.get("message", "查询作业日志失败"),
+                }
+            )
+            continue
+
+        response = log_result.get("data", {})
+        step_res = response.get("log_content", "")
+        if not step_res:
+            log_list.append(
+                {
+                    "bk_host_id": bk_host_id,
+                    "message": "未获取到日志内容",
+                }
+            )
+            continue
+
+        try:
+            json_step_res = json.loads(step_res)
+        except (TypeError, json.JSONDecodeError):
+            log_list.append(
+                {
+                    "bk_host_id": bk_host_id,
+                    "message": "作业日志非JSON格式，请到JOB平台查看详情",
+                }
+            )
+            continue
+
+        final_host_id = response.get("bk_host_id", bk_host_id)
+        if isinstance(json_step_res, list):
+            for one_record in json_step_res:
+                if not isinstance(one_record, dict):
+                    continue
+                one_record["bk_host_id"] = final_host_id
+                one_record["bk_file_dir"] = search_path
+                one_record["bk_file_suffix"] = suffix
+                one_record["bk_file_operator"] = operator
+                one_record["bk_job_link"] = job_link
+                log_list.append(one_record)
+                BackupRecord.objects.create(**one_record)
+        elif isinstance(json_step_res, dict):
+            json_step_res["bk_host_id"] = final_host_id
+            json_step_res["bk_file_dir"] = search_path
+            json_step_res["bk_file_suffix"] = suffix
+            json_step_res["bk_file_operator"] = operator
+            json_step_res["bk_job_link"] = job_link
+
+            if json_step_res.get("message"):
+                log_list.append(json_step_res)
+            else:
+                if "bk_backup_name" not in json_step_res:
+                    json_step_res["bk_backup_name"] = json_step_res.get("backup_name", "")
+                if "bk_file_create_time" not in json_step_res:
+                    json_step_res["bk_file_create_time"] = json_step_res.get("create_time", "")
+                log_list.append(json_step_res)
+                BackupRecord.objects.create(**json_step_res)
+        else:
+            log_list.append(
+                {
+                    "bk_host_id": final_host_id,
+                    "message": "作业日志结构异常",
+                }
+            )
+
+    return JsonResponse(
+        {
+            "result": True,
+            "code": WEB_SUCCESS_CODE,
+            "job_instance_id": job_instance_id,
+            "job_url": job_link,
+            "data": log_list,
+        }
+    )
 
 
 def get_backup_record(request):
     """
     查询备份记录
     """
-
-    pass
+    res_data = {
+        "result": True,
+        "data": list(BackupRecord.objects.all().order_by("-id").values()),
+        "code": WEB_SUCCESS_CODE,
+    }
+    return JsonResponse(res_data)
